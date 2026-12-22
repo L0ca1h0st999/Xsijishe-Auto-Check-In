@@ -11,8 +11,8 @@ import re
 import socket
 import sys
 import time
-from typing import Callable
-from urllib.parse import unquote, urlparse
+from typing import Any, Callable
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -25,8 +25,10 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 
 BASE_URL = "https://xsijishe.com"
 DEFAULT_BASE_URL = "https://xsijishe.com"
-SIGN_PAGE_URL = f"{BASE_URL}/k_misign-sign.html"
-SIGN_API_URL = f"{BASE_URL}/plugin.php?id=k_misign:sign&operation=qiandao"
+SIGN_PAGE_PATH = "/plugin.php?id=k_misign:sign"
+SIGN_API_PATH = "/plugin.php?id=k_misign:sign&operation=qiandao"
+SIGN_PAGE_URL = f"{BASE_URL}{SIGN_PAGE_PATH}"
+SIGN_API_URL = f"{BASE_URL}{SIGN_API_PATH}"
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -97,10 +99,10 @@ def check_network_connectivity(timeout: float = 5.0) -> dict[str, str]:
     configured_base = get_configured_proxy_url()
     if configured_base:
         access_mode = get_access_mode_desc(configured_base)
-        probe_url = f"{configured_base}/k_misign-sign.html"
+        probe_url = f"{configured_base}{SIGN_PAGE_PATH}"
     else:
         access_mode = f"直连目标站点 ({DEFAULT_BASE_URL})"
-        probe_url = f"{DEFAULT_BASE_URL}/k_misign-sign.html"
+        probe_url = f"{DEFAULT_BASE_URL}{SIGN_PAGE_PATH}"
 
     report = {
         "access_mode": access_mode,
@@ -159,6 +161,10 @@ def check_network_connectivity(timeout: float = 5.0) -> dict[str, str]:
         server = probe_resp.headers.get("server", "")
         if probe_resp.status_code == 200:
             report["gateway_status"] = f"HTTP 200 正常 (Server: {server or '未知'})"
+        elif probe_resp.status_code == 500 and Xsijishe._looks_like_sign_page(probe_resp.text or ""):
+            report["gateway_status"] = (
+                f"HTTP 500 [页面正文正常 - 站点返回异常状态码] (Server: {server or '未知'})"
+            )
         elif probe_resp.status_code == 403:
             text = probe_resp.text or ""
             if (
@@ -296,8 +302,8 @@ class Xsijishe:
             or DEFAULT_BASE_URL
         )
         self.base_url = normalize_base_url(raw_base)
-        self.sign_page_url = f"{self.base_url}/k_misign-sign.html"
-        self.sign_api_url = f"{self.base_url}/plugin.php?id=k_misign:sign&operation=qiandao"
+        self.sign_page_url = f"{self.base_url}{SIGN_PAGE_PATH}"
+        self.sign_api_url = f"{self.base_url}{SIGN_API_PATH}"
 
         # Mount proxy if provided via account or environment
         proxy = account.get("proxy") or os.getenv("PROXY") or os.getenv("HTTPS_PROXY")
@@ -314,17 +320,24 @@ class Xsijishe:
             headers["User-Agent"] = custom_ua
         headers["Cookie"] = self.cookie
         # Referer should always be the standard target sign page
-        headers["Referer"] = f"{DEFAULT_BASE_URL}/k_misign-sign.html"
+        headers["Referer"] = self.sign_page_url
         if extra:
             headers.update(extra)
         return headers
 
-    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+    def _request(
+        self,
+        method: str,
+        url: str,
+        allow_statuses: tuple[int, ...] = (),
+        **kwargs,
+    ) -> requests.Response:
         try:
             kwargs.setdefault("timeout", self.timeout)
             kwargs.setdefault("headers", self._headers(kwargs.pop("headers", None)))
             response = self.session.request(method, url, **kwargs)
-            response.raise_for_status()
+            if response.status_code not in allow_statuses:
+                response.raise_for_status()
             return response
         except requests.Timeout as exc:
             raise XsijisheAPIError("请求司机社接口超时") from exc
@@ -348,29 +361,181 @@ class Xsijishe:
             raise XsijisheAPIError(f"请求司机社接口失败（{detail}）") from exc
 
     @staticmethod
+    def _looks_like_sign_page(html: str) -> bool:
+        """Return True if HTML looks like a valid k_misign sign-in page."""
+        if not html:
+            return False
+        markers = (
+            "data-sign-form",
+            "data-sign-state",
+            "data-sign-lasted",
+            "xsj-sign-hero",
+            "xsj-sign-top",
+            "JD_sign",
+            "discuz_uid",
+        )
+        return any(marker in html for marker in markers)
+
+    @staticmethod
+    def _is_new_ui(html: str) -> bool:
+        """Detect the redesigned k_misign UI using data-sign-* attributes."""
+        return any(
+            marker in html
+            for marker in (
+                "xsj-sign-hero",
+                "xsj-sign-top",
+                "data-sign-form",
+                "data-sign-state",
+                "data-sign-lasted",
+            )
+        )
+
+    @staticmethod
+    def _is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @classmethod
+    def parse_sign_json(cls, raw_text: str) -> dict[str, Any] | None:
+        """Parse and validate JSON response returned by the new k_misign POST endpoint.
+
+        Mirrors valid(v) and xhr.onload checks from sign-ui.js:
+        - Required: code (str), message (str), signed (bool),
+          days/lasted/mdays/rank/reward (non-negative int).
+        - Optional on success: todayq/highestq/lastreward (int),
+          progress ({label: str, hint: str, max: bool, percent: number}).
+        Returns None if raw_text is not valid JSON matching the k_misign schema.
+        """
+        import json
+
+        if not raw_text:
+            return None
+        try:
+            data = json.loads(raw_text)
+        except (ValueError, TypeError):
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        if not (
+            isinstance(data.get("code"), str)
+            and isinstance(data.get("message"), str)
+            and isinstance(data.get("signed"), bool)
+            and all(
+                cls._is_int(data.get(key)) and data[key] >= 0
+                for key in ("days", "lasted", "mdays", "rank", "reward")
+            )
+        ):
+            return None
+
+        return data
+
+    @classmethod
+    def _stats_from_json(cls, data: dict[str, Any]) -> dict[str, str]:
+        """Convert a validated sign-in JSON payload into normalized stats strings."""
+        stats: dict[str, str] = {
+            "lxdays": str(data["lasted"]),
+            "lxtdays": str(data["days"]),
+            "mdays": str(data["mdays"]),
+            "rank": str(data["rank"]),
+            "lxreward": str(
+                data["lastreward"] if cls._is_int(data.get("lastreward")) else data["reward"]
+            ),
+            "lxlevel": "",
+            "hint": "",
+            "todayq": str(data["todayq"]) if cls._is_int(data.get("todayq")) else "",
+            "highestq": str(data["highestq"]) if cls._is_int(data.get("highestq")) else "",
+        }
+        progress = data.get("progress")
+        if isinstance(progress, dict):
+            if isinstance(progress.get("label"), str):
+                stats["lxlevel"] = progress["label"].strip()
+            if isinstance(progress.get("hint"), str):
+                stats["hint"] = progress["hint"].strip()
+        return stats
+
+    @staticmethod
+    def _format_json_status(data: dict[str, Any]) -> str:
+        """Build a concise user-facing message from a validated sign-in JSON response."""
+        code = data.get("code", "")
+        message = (data.get("message") or "").strip()
+        reward = data.get("lastreward") if isinstance(data.get("lastreward"), int) and not isinstance(data.get("lastreward"), bool) else data.get("reward", 0)
+        rank = data.get("rank", 0)
+        days = data.get("days", 0)
+
+        if code == "already":
+            detail = f"（今日第 {rank} 名，累计 {days} 天）" if rank else ""
+            return f"今日已完成签到{detail}"
+
+        if code == "ok":
+            parts = []
+            if reward:
+                parts.append(f"+{reward} 积分")
+            if rank:
+                parts.append(f"今日第 {rank} 名")
+            if days:
+                parts.append(f"累计 {days} 天")
+            if parts:
+                return f"签到成功（{'，'.join(parts)}）"
+            return message or "签到成功"
+
+        return message or "签到请求已提交"
+
+    @staticmethod
     def _parse_stats(html: str) -> dict[str, str]:
         """Extract check-in statistics from page HTML.
 
-        Target attributes:
-        - 连续签到 (id="lxdays")
-        - 签到等级 (id="lxlevel")
-        - 积分奖励 (id="lxreward")
-        - 总天数 (id="lxtdays")
+        Supports both the redesigned k_misign UI (`data-sign-*` attributes)
+        and legacy Discuz! k_misign inputs (`#lxdays`, `#lxlevel`, `#lxreward`, `#lxtdays`).
         """
         stats: dict[str, str] = {
             "lxdays": "",
             "lxlevel": "",
             "lxreward": "",
             "lxtdays": "",
+            "mdays": "",
+            "rank": "",
+            "hint": "",
+            "todayq": "",
+            "highestq": "",
         }
+
+        # 1. Redesigned UI data-sign-* attributes
+        new_ui_patterns = [
+            ("lxdays", r'data-sign-lasted(?:=["\'][^"\']*["\'])?[^>]*>\s*(\d+)\s*<'),
+            ("lxtdays", r'data-sign-days(?:=["\'][^"\']*["\'])?[^>]*>\s*(\d+)\s*<'),
+            ("mdays", r'data-sign-mdays(?:=["\'][^"\']*["\'])?[^>]*>\s*(\d+)\s*<'),
+            ("lxlevel", r'data-sign-level(?:=["\'][^"\']*["\'])?[^>]*>\s*([^<]+?)\s*<'),
+            ("hint", r'data-sign-hint(?:=["\'][^"\']*["\'])?[^>]*>\s*([^<]+?)\s*<'),
+            ("todayq", r'data-sign-today(?:=["\'][^"\']*["\'])?[^>]*>\s*(\d+)\s*<'),
+            ("highestq", r'data-sign-high(?:=["\'][^"\']*["\'])?[^>]*>\s*(\d+)\s*<'),
+        ]
+        for key, pattern in new_ui_patterns:
+            m = re.search(pattern, html)
+            if m and m.group(1).strip():
+                stats[key] = m.group(1).strip()
+
+        # Extract rank and reward from data-sign-result when already signed in
+        result_match = re.search(r'<[^>]*data-sign-result[^>]*>([\s\S]*?)</div>|<[^>]*data-sign-result[^>]*>([\s\S]*?)</span>', html)
+        if result_match:
+            result_text = re.sub(r'<[^>]+>', ' ', result_match.group(1) or result_match.group(2) or "")
+            rank_m = re.search(r'第\s*(\d+)\s*名', result_text)
+            reward_m = re.search(r'\+\s*(\d+)\s*积分', result_text)
+            if rank_m and not stats["rank"]:
+                stats["rank"] = rank_m.group(1).strip()
+            if reward_m and not stats["lxreward"]:
+                stats["lxreward"] = reward_m.group(1).strip()
+
+        # 2. Legacy hidden input values
         for key in ("lxdays", "lxlevel", "lxreward", "lxtdays"):
+            if stats[key]:
+                continue
             m = re.search(rf'id=["\']{key}["\'][^>]*value=["\']([^"\']*)["\']', html)
             if not m:
                 m = re.search(rf'value=["\']([^"\']*)["\'][^>]*id=["\']{key}["\']', html)
             if m and m.group(1).strip():
                 stats[key] = m.group(1).strip()
 
-        # Fallback to <h4> headings if input values were not matched
+        # 3. Legacy fallback to <h4> headings
         heading_map = [
             ("lxdays", "连续签到"),
             ("lxlevel", "签到等级"),
@@ -391,12 +556,69 @@ class Xsijishe:
 
         return stats
 
+    @staticmethod
+    def _extract_formhash(html: str) -> str | None:
+        """Extract formhash CSRF token from redesigned or legacy sign-in HTML."""
+        # Prefer token inside [data-sign-form]
+        form_match = re.search(r'<form[^>]*data-sign-form[^>]*>([\s\S]*?)</form>', html)
+        if form_match:
+            form_html = form_match.group(1)
+            m = (
+                re.search(r'name=["\']formhash["\'][^>]*value=["\']([a-zA-Z0-9]+)["\']', form_html)
+                or re.search(r'value=["\']([a-zA-Z0-9]+)["\'][^>]*name=["\']formhash["\']', form_html)
+            )
+            if m:
+                return m.group(1)
+
+        patterns = (
+            r'name=["\']formhash["\'][^>]*data-sign-token[^>]*value=["\']([a-zA-Z0-9]+)["\']',
+            r'name=["\']formhash["\'][^>]*value=["\']([a-zA-Z0-9]+)["\']',
+            r'value=["\']([a-zA-Z0-9]+)["\'][^>]*name=["\']formhash["\']',
+            r'data-sign-token[^>]*value=["\']([a-zA-Z0-9]+)["\']',
+            r'var\s+FORMHASH\s*=\s*[\'"]([a-zA-Z0-9]+)[\'"]',
+            r'formhash=([0-9a-fA-F]{8})',
+        )
+        for pattern in patterns:
+            m = re.search(pattern, html)
+            if m:
+                return m.group(1)
+        return None
+
+    @staticmethod
+    def _is_already_signed_new_ui(html: str) -> bool:
+        """Detect signed-in state in redesigned k_misign UI without false positives.
+
+        Important: `.xsj-sign-totals` always contains `<span>今日已签</span>` even
+        before signing in, so never check bare `"今日已签" in html` for the new UI.
+        """
+        if re.search(r'<form[^>]*data-sign-form\b', html):
+            return False
+        if re.search(r'data-sign-state=["\']done["\']', html):
+            return True
+        if "xsj-sign-arrived" in html:
+            return True
+        result_tag = re.search(r'<[a-zA-Z0-9]+[^>]*data-sign-result\b[^>]*>', html)
+        if result_tag and not re.search(r'\bhidden\b', result_tag.group(0), flags=re.IGNORECASE):
+            return True
+        if re.search(r'data-sign-label[^>]*>\s*已签', html):
+            return True
+        if "今日已签到" in html:
+            return True
+        return False
+
     def get_sign_page(self) -> dict:
         """Fetch the sign-in page and parse user status and formhash."""
-        resp = self._request("GET", self.sign_page_url)
+        resp = self._request("GET", self.sign_page_url, allow_statuses=(500,))
         html = resp.text
 
+        # Site quirk: k_misign:sign may return HTTP 500 with a full valid HTML body.
+        if resp.status_code == 500 and not self._looks_like_sign_page(html):
+            raise XsijisheAPIError("请求司机社接口失败（HTTP 500）")
+
+        is_new_ui = self._is_new_ui(html)
+
         # 1. Check if user is logged in
+        has_logged_in_uid = bool(re.search(r'home\.php\?mod=space(?:&amp;|&)uid=[1-9]\d*', html))
         is_guest = False
         if "discuz_uid = '0'" in html or 'discuz_uid = "0"' in html:
             is_guest = True
@@ -404,24 +626,24 @@ class Xsijishe:
             jd_sign_match = re.search(r'id=["\']JD_sign["\'][^>]*href=["\']([^"\']+)["\']', html)
             if jd_sign_match and "login" in jd_sign_match.group(1):
                 is_guest = True
+        elif is_new_ui and not has_logged_in_uid:
+            if not re.search(r'class=["\']xsj-sign-info["\'][\s\S]*?<h2[^>]*>\s*[^<\s]+', html):
+                is_guest = True
 
         if is_guest:
             raise XsijisheAPIError("账号 Cookie 已失效或未登录，请重新获取")
 
         # 2. Extract formhash
-        formhash_match = (
-            re.search(r'name=["\']formhash["\']\s+value=["\']([a-zA-Z0-9]+)["\']', html)
-            or re.search(r'var\s+FORMHASH\s*=\s*[\'"]([a-zA-Z0-9]+)[\'"]', html)
-            or re.search(r'formhash=([a-zA-Z0-9]{8})', html)
-        )
-        if not formhash_match:
+        formhash = self._extract_formhash(html)
+        if not formhash:
             raise XsijisheAPIError("无法从签到页面解析到 formhash 安全凭证")
-        formhash = formhash_match.group(1)
 
         # 3. Extract user nickname if available in page
         username = self.user
         name_match = (
-            re.search(r'<strong class="vwmy"><a[^>]*>([^<]+)</a>', html)
+            re.search(r'class=["\']xsj-sign-info["\'][\s\S]*?<h2[^>]*>\s*([^<]+?)\s*</h2>', html)
+            or re.search(r'class=["\']nexvwmy["\'][\s\S]*?<span[^>]*>\s*([^<]+?)\s*</span>', html)
+            or re.search(r'<strong class="vwmy"><a[^>]*>([^<]+)</a>', html)
             or re.search(r'<a[^>]*class="author"[^>]*>([^<]+)</a>', html)
         )
         if name_match and name_match.group(1).strip():
@@ -431,12 +653,15 @@ class Xsijishe:
         stats = self._parse_stats(html)
         consecutive_days = int(stats["lxdays"]) if stats["lxdays"].isdigit() else 0
 
-        # Check if already signed in today
-        already_signed = False
-        if "今日已签" in html or "今日已签到" in html:
-            already_signed = True
-        elif re.search(r'id=["\']JD_sign["\'][^>]*class=["\'][^"\']*(?:haveread|signed)[^"\']*["\']', html):
-            already_signed = True
+        # 5. Check if already signed in today
+        if is_new_ui:
+            already_signed = self._is_already_signed_new_ui(html)
+        else:
+            already_signed = False
+            if "今日已签" in html or "今日已签到" in html:
+                already_signed = True
+            elif re.search(r'id=["\']JD_sign["\'][^>]*class=["\'][^"\']*(?:haveread|signed)[^"\']*["\']', html):
+                already_signed = True
 
         return {
             "formhash": formhash,
@@ -444,6 +669,7 @@ class Xsijishe:
             "consecutive_days": consecutive_days,
             "already_signed": already_signed,
             "stats": stats,
+            "ui_version": "new" if is_new_ui else "legacy",
             "html": html,
         }
 
@@ -479,18 +705,78 @@ class Xsijishe:
 
         return "签到请求已提交"
 
-    def sign_in(self, formhash: str) -> str:
-        """Perform sign-in request using formhash."""
-        # Discuz! k_misign plugin AJAX sign-in endpoint
+    def _sign_in_with_details(self, formhash: str, ui_version: str = "new") -> tuple[str, dict[str, Any] | None]:
+        """Submit sign-in request and return (status_message, json_data_or_none)."""
+        if ui_version == "new":
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Origin": self.base_url,
+                "Referer": self.sign_page_url,
+                "X-Requested-With": "XMLHttpRequest",
+            }
+            resp = self._request(
+                "POST",
+                self.sign_api_url,
+                headers=headers,
+                data=f"formhash={quote(formhash, safe='')}",
+            )
+            data = self.parse_sign_json(resp.text)
+            if data is not None:
+                if not data["signed"] or data["code"] not in ("ok", "already"):
+                    raise XsijisheAPIError(
+                        f"签到失败：{data['message'].strip() or data['code']}"
+                    )
+                return self._format_json_status(data), data
+            return self.clean_sign_response(resp.text), None
+
+        # Legacy Discuz! k_misign plugin AJAX GET endpoint
         ajax_headers = {
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"{DEFAULT_BASE_URL}/k_misign-sign.html",
+            "Referer": self.sign_page_url,
         }
-
-        # Try GET request first (the standard k_misign trigger)
         sign_url = f"{self.sign_api_url}&format=button&formhash={formhash}"
         resp = self._request("GET", sign_url, headers=ajax_headers)
-        return self.clean_sign_response(resp.text)
+        return self.clean_sign_response(resp.text), None
+
+    def sign_in(self, formhash: str, ui_version: str = "new") -> str:
+        """Perform sign-in request using formhash."""
+        msg, _ = self._sign_in_with_details(formhash, ui_version=ui_version)
+        return msg
+
+    @staticmethod
+    def _format_summary(
+        username: str,
+        stats: dict[str, str],
+        status_line: str,
+        fallback_consecutive_days: int = 0,
+    ) -> str:
+        """Format check-in result lines supporting both new and legacy stats fields."""
+        lxdays = stats.get("lxdays") or str(fallback_consecutive_days or 0)
+        lxlevel = stats.get("lxlevel") or "1"
+        lxreward = stats.get("lxreward") or "0"
+        lxtdays = stats.get("lxtdays") or lxdays
+        mdays = stats.get("mdays") or ""
+        rank = stats.get("rank") or ""
+        hint = stats.get("hint") or ""
+
+        level_str = f"Lv.{lxlevel}" if lxlevel.isdigit() else lxlevel
+        reward_str = f"+{lxreward}" if lxreward.isdigit() and not lxreward.startswith("+") else lxreward
+
+        lines = [
+            f"👤 用户：{username}",
+            f"📊 连续签到：{lxdays} 天",
+            f"🎖️ 签到等级：{level_str}",
+            f"🎁 积分奖励：{reward_str}",
+            f"📅 总天数：{lxtdays} 天",
+        ]
+        if mdays:
+            lines.append(f"🗓️ 本月签到：{mdays} 天")
+        if rank and rank != "0":
+            lines.append(f"🏆 今日排名：第 {rank} 名")
+        if hint:
+            lines.append(f"💡 进度提示：{hint}")
+        lines.append(status_line)
+        return "\n".join(lines)
 
     def do_sign_browser(self, wait_after_sign: float | None = None) -> str:
         """Execute sign-in using a headless browser to bypass Cloudflare Turnstile / 5s shield."""
@@ -569,12 +855,21 @@ class Xsijishe:
 
                 page = context.new_page()
                 captured_sign_rewards: list[str] = []
+                captured_sign_json: list[dict[str, Any]] = []
 
                 def handle_response(response):
                     try:
                         url_lower = response.url.lower()
                         if ("k_misign" in url_lower and "qiandao" in url_lower) or ("plugin.php" in url_lower and "sign" in url_lower and "qiandao" in url_lower):
                             resp_text = response.text()
+                            parsed_json = Xsijishe.parse_sign_json(resp_text)
+                            if parsed_json is not None:
+                                captured_sign_json.append(parsed_json)
+                                if parsed_json["signed"] and parsed_json["code"] in ("ok", "already"):
+                                    captured_sign_rewards.append(Xsijishe._format_json_status(parsed_json))
+                                else:
+                                    captured_sign_rewards.append(f"签到失败：{parsed_json['message'].strip() or parsed_json['code']}")
+                                return
                             clean_msg = Xsijishe.clean_sign_response(resp_text)
                             if clean_msg:
                                 captured_sign_rewards.append(clean_msg)
@@ -587,7 +882,7 @@ class Xsijishe:
                 # Wait for Cloudflare Turnstile challenge completion and target elements
                 try:
                     page.wait_for_selector(
-                        "#JD_sign, .btnvisted, a.author, strong.vwmy, .nex_member, .qdleft",
+                        "[data-sign-form], [data-sign-state], .xsj-sign-hero, .xsj-sign-info, #JD_sign, .btnvisted, a.author, strong.vwmy, .nex_member, .qdleft",
                         timeout=25000,
                     )
                 except Exception:
@@ -606,12 +901,14 @@ class Xsijishe:
                 if "discuz_uid = '0'" in content or 'discuz_uid = "0"' in content:
                     raise XsijisheAPIError("账号 Cookie 已失效或未登录，请重新获取")
 
+                is_new_ui = self._is_new_ui(content)
+                new_sign_form = page.locator("[data-sign-form] button[type='submit'], [data-sign-form] .xsj-sign-cta, .xsj-sign-cta")
                 jd_sign = page.locator("#JD_sign")
                 btn_visted = page.locator(".btnvisted, .btn_haveread, .J_haveread")
 
                 # Extract username
                 username = self.user
-                vwmy = page.locator("strong.vwmy a, a.author")
+                vwmy = page.locator(".xsj-sign-info h2, .nexvwmy span, strong.vwmy a, a.author")
                 if vwmy.count() > 0:
                     try:
                         nick = vwmy.first.inner_text(timeout=3000).strip()
@@ -622,7 +919,14 @@ class Xsijishe:
 
                 # Check if already signed today
                 already_signed = False
-                if btn_visted.count() > 0 or "今日已签" in content or "btnvisted" in content:
+                if is_new_ui:
+                    if new_sign_form.count() > 0:
+                        already_signed = False
+                    elif self._is_already_signed_new_ui(content):
+                        already_signed = True
+                    elif page.locator("[data-sign-state='done'], [data-sign-result].xsj-sign-arrived").count() > 0:
+                        already_signed = True
+                elif btn_visted.count() > 0 or "今日已签" in content or "btnvisted" in content:
                     already_signed = True
                 elif jd_sign.count() > 0:
                     try:
@@ -642,23 +946,41 @@ class Xsijishe:
                 if already_signed:
                     status_line = "✅ 今日已签到，无需重复打卡"
                 else:
-                    if jd_sign.count() == 0:
+                    if new_sign_form.count() > 0:
+                        sign_btn = new_sign_form.first
+                        using_new_btn = True
+                    elif jd_sign.count() > 0:
+                        sign_btn = jd_sign.first
+                        using_new_btn = False
+                    else:
                         raise XsijisheAPIError(f"未能在页面找到签到按钮 (页面标题: {title})")
-                    sign_btn = jd_sign.first
 
                     clicked = False
                     try:
                         with page.expect_response(
                             lambda r: ("k_misign" in r.url.lower() and "qiandao" in r.url.lower())
-                            or ("plugin.php" in r.url.lower() and "sign" in r.url.lower()),
+                            or ("plugin.php" in r.url.lower() and "sign" in r.url.lower() and r.request.method.upper() == "POST"),
                             timeout=8000,
                         ) as resp_info:
                             sign_btn.click(timeout=5000)
                             clicked = True
                         resp = resp_info.value
-                        clean_msg = Xsijishe.clean_sign_response(resp.text())
-                        if clean_msg:
-                            captured_sign_rewards.append(clean_msg)
+                        resp_text = resp.text()
+                        parsed_json = Xsijishe.parse_sign_json(resp_text)
+                        if parsed_json is not None:
+                            captured_sign_json.append(parsed_json)
+                            if parsed_json["signed"] and parsed_json["code"] in ("ok", "already"):
+                                captured_sign_rewards.append(Xsijishe._format_json_status(parsed_json))
+                            else:
+                                raise XsijisheAPIError(
+                                    f"签到失败：{parsed_json['message'].strip() or parsed_json['code']}"
+                                )
+                        else:
+                            clean_msg = Xsijishe.clean_sign_response(resp_text)
+                            if clean_msg:
+                                captured_sign_rewards.append(clean_msg)
+                    except XsijisheAPIError:
+                        raise
                     except Exception:
                         if not clicked:
                             try:
@@ -672,79 +994,79 @@ class Xsijishe:
                         except Exception:
                             time.sleep(wait_after_sign)
 
-                    # Determine sign-in result safely without assuming #JD_sign still exists
+                    # Determine sign-in result safely without assuming button still exists
                     if captured_sign_rewards:
                         status_line = f"🎉 签到结果：{captured_sign_rewards[-1]}"
                     else:
                         page_content_after = page.content()
-                        visted_loc = page.locator(".btnvisted, .btn_haveread, .J_haveread")
-
-                        visted_text = ""
-                        if visted_loc.count() > 0:
-                            try:
-                                visted_text = visted_loc.first.inner_text(timeout=2000)
-                            except Exception:
-                                visted_text = ""
-
-                        sign_text = ""
-                        sign_class = ""
-                        if jd_sign.count() > 0:
-                            try:
-                                sign_text = jd_sign.first.inner_text(timeout=2000)
-                                sign_class = jd_sign.first.get_attribute("class", timeout=2000) or ""
-                            except Exception:
-                                sign_text = ""
-                                sign_class = ""
-
-                        if (
-                            visted_loc.count() > 0
-                            or "今日已签" in page_content_after
-                            or "今日已签" in visted_text
-                            or "今日已签" in sign_text
-                            or "haveread" in sign_class
-                            or "btnvisted" in sign_class
-                            or "signed" in sign_class
-                            or jd_sign.count() == 0  # Button was replaced/removed after sign-in
-                        ):
-                            status_line = "🎉 签到结果：签到成功"
-                        elif sign_text:
-                            clean_text = Xsijishe.clean_sign_response(sign_text)
-                            status_line = f"🎉 签到结果：{clean_text or '签到请求已提交'}"
+                        if using_new_btn:
+                            if self._is_already_signed_new_ui(page_content_after) or new_sign_form.count() == 0:
+                                status_line = "🎉 签到结果：签到成功"
+                            else:
+                                status_line = "🎉 签到结果：签到请求已提交"
                         else:
-                            status_line = "🎉 签到结果：签到请求已提交"
+                            visted_loc = page.locator(".btnvisted, .btn_haveread, .J_haveread")
 
-                # Extract check-in statistics
-                stats = {}
-                for stat_id in ("lxdays", "lxlevel", "lxreward", "lxtdays"):
-                    loc = page.locator(f"#{stat_id}")
-                    if loc.count() > 0:
-                        try:
-                            val = loc.first.get_attribute("value", timeout=2000)
-                            if val is not None and val.strip():
-                                stats[stat_id] = val.strip()
-                        except Exception:
-                            pass
+                            visted_text = ""
+                            if visted_loc.count() > 0:
+                                try:
+                                    visted_text = visted_loc.first.inner_text(timeout=2000)
+                                except Exception:
+                                    visted_text = ""
+
+                            sign_text = ""
+                            sign_class = ""
+                            if jd_sign.count() > 0:
+                                try:
+                                    sign_text = jd_sign.first.inner_text(timeout=2000)
+                                    sign_class = jd_sign.first.get_attribute("class", timeout=2000) or ""
+                                except Exception:
+                                    sign_text = ""
+                                    sign_class = ""
+
+                            if (
+                                visted_loc.count() > 0
+                                or "今日已签" in page_content_after
+                                or "今日已签" in visted_text
+                                or "今日已签" in sign_text
+                                or "haveread" in sign_class
+                                or "btnvisted" in sign_class
+                                or "signed" in sign_class
+                                or jd_sign.count() == 0  # Button was replaced/removed after sign-in
+                            ):
+                                status_line = "🎉 签到结果：签到成功"
+                            elif sign_text:
+                                clean_text = Xsijishe.clean_sign_response(sign_text)
+                                status_line = f"🎉 签到结果：{clean_text or '签到请求已提交'}"
+                            else:
+                                status_line = "🎉 签到结果：签到请求已提交"
+
+                # Extract check-in statistics (prefer validated JSON response)
+                stats: dict[str, str] = {}
+                if captured_sign_json:
+                    latest = captured_sign_json[-1]
+                    if latest["signed"] and latest["code"] in ("ok", "already"):
+                        stats = self._stats_from_json(latest)
 
                 if not stats.get("lxdays"):
-                    stats = self._parse_stats(page.content())
+                    # Try legacy #id input values first via locator
+                    for stat_id in ("lxdays", "lxlevel", "lxreward", "lxtdays"):
+                        loc = page.locator(f"#{stat_id}")
+                        if loc.count() > 0:
+                            try:
+                                val = loc.first.get_attribute("value", timeout=2000)
+                                if val is not None and val.strip():
+                                    stats[stat_id] = val.strip()
+                            except Exception:
+                                pass
 
-                lxdays = stats.get("lxdays") or "0"
-                lxlevel = stats.get("lxlevel") or "1"
-                lxreward = stats.get("lxreward") or "0"
-                lxtdays = stats.get("lxtdays") or lxdays
+                if not stats.get("lxdays"):
+                    parsed_stats = self._parse_stats(page.content())
+                    for k, v in parsed_stats.items():
+                        if v and not stats.get(k):
+                            stats[k] = v
 
-                level_str = f"Lv.{lxlevel}" if lxlevel.isdigit() else lxlevel
-                reward_str = f"+{lxreward}" if lxreward.isdigit() and not lxreward.startswith("+") else lxreward
-
-                lines = [
-                    f"👤 用户：{username}",
-                    f"📊 连续签到：{lxdays} 天",
-                    f"🎖️ 签到等级：{level_str}",
-                    f"🎁 积分奖励：{reward_str}",
-                    f"📅 总天数：{lxtdays} 天",
-                    status_line,
-                ]
-                return "\n".join(lines)
+                return self._format_summary(username, stats, status_line)
             finally:
                 browser.close()
 
@@ -759,40 +1081,38 @@ class Xsijishe:
 
         info = self.get_sign_page()
         username = info["username"]
+        ui_version = info.get("ui_version", "new")
 
         if info["already_signed"]:
             status_line = "✅ 今日已签到，无需重复打卡"
             stats = info["stats"]
         else:
-            reward_msg = self.sign_in(info["formhash"])
+            reward_msg, json_data = self._sign_in_with_details(
+                info["formhash"],
+                ui_version=ui_version,
+            )
             status_line = f"🎉 签到结果：{reward_msg}"
-            # 签到完成后等待片刻，重新获取网页最新统计属性
-            if wait_after_sign > 0:
-                time.sleep(wait_after_sign)
-            try:
-                updated_info = self.get_sign_page()
-                stats = updated_info["stats"]
-            except Exception:
-                stats = info["stats"]
+            if json_data is not None:
+                stats = dict(info["stats"])
+                for key, value in self._stats_from_json(json_data).items():
+                    if value:
+                        stats[key] = value
+            else:
+                # 签到完成后等待片刻，重新获取网页最新统计属性
+                if wait_after_sign > 0:
+                    time.sleep(wait_after_sign)
+                try:
+                    updated_info = self.get_sign_page()
+                    stats = updated_info["stats"]
+                except Exception:
+                    stats = info["stats"]
 
-        lxdays = stats.get("lxdays") or str(info.get("consecutive_days") or 0)
-        lxlevel = stats.get("lxlevel") or "1"
-        lxreward = stats.get("lxreward") or "0"
-        lxtdays = stats.get("lxtdays") or lxdays
-
-        level_str = f"Lv.{lxlevel}" if lxlevel.isdigit() else lxlevel
-        reward_str = f"+{lxreward}" if lxreward.isdigit() and not lxreward.startswith("+") else lxreward
-
-        lines = [
-            f"👤 用户：{username}",
-            f"📊 连续签到：{lxdays} 天",
-            f"🎖️ 签到等级：{level_str}",
-            f"🎁 积分奖励：{reward_str}",
-            f"📅 总天数：{lxtdays} 天",
+        return self._format_summary(
+            username,
+            stats,
             status_line,
-        ]
-
-        return "\n".join(lines)
+            fallback_consecutive_days=info.get("consecutive_days", 0),
+        )
 
 
 def main(

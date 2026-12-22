@@ -202,7 +202,7 @@ class XsijisheWorkflowTests(unittest.TestCase):
     def test_worker_base_url_customization(self):
         client = Xsijishe({"user": "测试", "cookie": "a=1", "worker": "https://custom.workers.dev/"})
         self.assertEqual(client.base_url, "https://custom.workers.dev")
-        self.assertEqual(client.sign_page_url, "https://custom.workers.dev/k_misign-sign.html")
+        self.assertEqual(client.sign_page_url, "https://custom.workers.dev/plugin.php?id=k_misign:sign")
         self.assertEqual(client.sign_api_url, "https://custom.workers.dev/plugin.php?id=k_misign:sign&operation=qiandao")
 
     def test_normalize_base_url_various_formats(self):
@@ -461,6 +461,227 @@ class XsijisheWorkflowTests(unittest.TestCase):
 
         self.assertIn("签到结果：签到成功，获得奖励：100车票 （已累计签到 22 天）", result)
         self.assertIn("连续签到：12 天", result)
+
+    def test_new_ui_not_signed_with_http_500_and_totals_label(self):
+        """New UI returns HTTP 500 with valid HTML and contains '今日已签' in site totals."""
+        page_html = """
+        <html>
+        <body>
+          <a class="xsj-sign-top" data-sign-state="ready" href="plugin.php?id=k_misign:sign">
+            <span data-sign-label="">去签到</span>
+          </a>
+          <a class="nexvwmy" href="home.php?mod=space&amp;uid=847164"><span>L0ca1h0st</span></a>
+          <section class="xsj-sign-card xsj-sign-hero">
+            <div class="xsj-sign-info">
+              <h2>L0ca1h0st</h2>
+              <span data-sign-level="">称号 · 货车司机</span>
+              <span data-sign-hint="" data-max="false">再连签 166 天领 +8888 车票 · 勋章</span>
+              <progress data-sign-progress="" max="100" value="10"></progress>
+            </div>
+            <div class="xsj-sign-numbers">
+              <div><b data-sign-lasted="">199</b><small>连续签到</small></div>
+              <div><b data-sign-days="">204</b><small>累计签到</small></div>
+              <div><b data-sign-mdays="">21</b><small>本月签到</small></div>
+            </div>
+            <div class="xsj-sign-action" data-sign-action="">
+              <form method="post" action="plugin.php?id=k_misign:sign&amp;operation=qiandao" data-sign-form="">
+                <input type="hidden" name="formhash" value="19f05342">
+                <input type="hidden" name="sign_return" value="plugin.php?id=k_misign:sign">
+                <button type="submit" class="xsj-sign-cta">立即签到</button>
+              </form>
+              <div data-sign-result="" hidden=""><span></span></div>
+            </div>
+          </section>
+          <section class="xsj-sign-card xsj-sign-totals">
+            <div><span>今日已签</span><b data-sign-today="">35945</b></div>
+            <div><span>历史最高</span><b data-sign-high="">44754</b></div>
+          </section>
+        </body>
+        </html>
+        """
+        json_resp = (
+            '{"code":"ok","message":"签到成功","signed":true,'
+            '"days":205,"lasted":200,"mdays":22,"rank":1234,"reward":288,'
+            '"todayq":35946,"highestq":44754,"lastreward":288,'
+            '"progress":{"label":"称号 · 货车司机","hint":"再连签 165 天领 +8888 车票 · 勋章","max":false,"percent":11}}'
+        )
+        session = FakeSession([
+            FakeResponse(page_html, status_code=500),
+            FakeResponse(json_resp, status_code=200),
+        ])
+        client = Xsijishe({"user": "账号1", "cookie": "dummy=1"}, session=session)
+        result = client.do_sign(wait_after_sign=0)
+
+        self.assertEqual(len(session.calls), 2)
+        method, url, kwargs = session.calls[1]
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, "https://xsijishe.com/plugin.php?id=k_misign:sign&operation=qiandao")
+        self.assertEqual(kwargs["data"], "formhash=19f05342")
+        self.assertEqual(
+            kwargs["headers"]["Content-Type"],
+            "application/x-www-form-urlencoded; charset=UTF-8",
+        )
+        self.assertIn("用户：账号1 (L0ca1h0st)", result)
+        self.assertIn("连续签到：200 天", result)
+        self.assertIn("签到等级：称号 · 货车司机", result)
+        self.assertIn("积分奖励：+288", result)
+        self.assertIn("总天数：205 天", result)
+        self.assertIn("本月签到：22 天", result)
+        self.assertIn("今日排名：第 1234 名", result)
+        self.assertIn("进度提示：再连签 165 天领 +8888 车票 · 勋章", result)
+        self.assertIn("签到结果：签到成功（+288 积分，今日第 1234 名，累计 205 天）", result)
+
+    def test_new_ui_already_signed(self):
+        html = """
+        <html>
+        <body>
+          <a class="xsj-sign-top" data-sign-state="done" href="plugin.php?id=k_misign:sign">
+            <span data-sign-label="">已签 · 200天</span>
+          </a>
+          <a href="home.php?mod=space&amp;uid=847164">L0ca1h0st</a>
+          <section class="xsj-sign-card xsj-sign-hero">
+            <div class="xsj-sign-info">
+              <h2>L0ca1h0st</h2>
+              <span data-sign-level="">称号 · 货车司机</span>
+              <span data-sign-hint="" data-max="false">再连签 165 天领 +8888 车票 · 勋章</span>
+            </div>
+            <div class="xsj-sign-numbers">
+              <div><b data-sign-lasted="">200</b><small>连续签到</small></div>
+              <div><b data-sign-days="">205</b><small>累计签到</small></div>
+              <div><b data-sign-mdays="">22</b><small>本月签到</small></div>
+            </div>
+            <div class="xsj-sign-action" data-sign-action="">
+              <div data-sign-result="" class="xsj-sign-arrived">
+                <span>今日已签 · 第 50 名 · +310 积分</span>
+              </div>
+            </div>
+          </section>
+          <a href="search.php?mod=forum&amp;formhash=19f05342">search</a>
+        </body>
+        </html>
+        """
+        session = FakeSession([FakeResponse(html, status_code=500)])
+        client = Xsijishe({"user": "账号1", "cookie": "dummy=1"}, session=session)
+        result = client.do_sign(wait_after_sign=0)
+        self.assertEqual(len(session.calls), 1)
+        self.assertIn("今日已签到，无需重复打卡", result)
+        self.assertIn("连续签到：200 天", result)
+        self.assertIn("总天数：205 天", result)
+        self.assertIn("本月签到：22 天", result)
+        self.assertIn("今日排名：第 50 名", result)
+        self.assertIn("积分奖励：+310", result)
+
+    def test_new_ui_http_500_real_error_raises(self):
+        session = FakeSession([FakeResponse("<html>Internal Server Error</html>", status_code=500)])
+        client = Xsijishe({"user": "账号1", "cookie": "dummy=1"}, session=session)
+        with self.assertRaises(XsijisheAPIError) as ctx:
+            client.get_sign_page()
+        self.assertIn("HTTP 500", str(ctx.exception))
+
+    def test_new_ui_json_failure_raises(self):
+        page_html = """
+        <html>
+          <a href="home.php?mod=space&amp;uid=123">Tester</a>
+          <section class="xsj-sign-hero">
+            <div class="xsj-sign-info"><h2>Tester</h2></div>
+            <form data-sign-form=""><input type="hidden" name="formhash" value="abcd1234"></form>
+          </section>
+        </html>
+        """
+        fail_json = '{"code":"error","message":"今日签到已关闭","signed":false,"days":1,"lasted":1,"mdays":1,"rank":0,"reward":0}'
+        session = FakeSession([FakeResponse(page_html), FakeResponse(fail_json)])
+        client = Xsijishe({"user": "账号1", "cookie": "dummy=1"}, session=session)
+        with self.assertRaises(XsijisheAPIError) as ctx:
+            client.do_sign(wait_after_sign=0)
+        self.assertIn("今日签到已关闭", str(ctx.exception))
+
+    def test_parse_sign_json_validation(self):
+        self.assertIsNone(Xsijishe.parse_sign_json("not json"))
+        self.assertIsNone(Xsijishe.parse_sign_json('{"code":"ok"}'))
+        self.assertIsNone(
+            Xsijishe.parse_sign_json(
+                '{"code":"ok","message":"","signed":true,"days":true,"lasted":1,"mdays":1,"rank":1,"reward":1}'
+            )
+        )
+        valid = Xsijishe.parse_sign_json(
+            '{"code":"already","message":"已签","signed":true,"days":10,"lasted":5,"mdays":3,"rank":100,"reward":200}'
+        )
+        self.assertIsNotNone(valid)
+        self.assertEqual(valid["code"], "already")
+
+    def test_do_sign_browser_new_ui_json_response(self):
+        client = Xsijishe({"user": "测试", "cookie": "dummy=1", "mode": "browser"})
+
+        html_before = (
+            '<html><body>'
+            '<a class="xsj-sign-top" data-sign-state="ready" href="plugin.php?id=k_misign:sign">去签到</a>'
+            '<section class="xsj-sign-hero">'
+            '<div class="xsj-sign-info"><h2>L0ca1h0st</h2></div>'
+            '<div class="xsj-sign-action" data-sign-action="">'
+            '<form data-sign-form=""><input type="hidden" name="formhash" value="19f05342">'
+            '<button type="submit" class="xsj-sign-cta">立即签到</button></form>'
+            '</div></section>'
+            '<section class="xsj-sign-totals"><div><span>今日已签</span><b data-sign-today="">35945</b></div></section>'
+            '</body></html>'
+        )
+        mock_page = MagicMock()
+        mock_page.title.return_value = "每日签到"
+        mock_page.content.return_value = html_before
+
+        mock_new_btn = MagicMock()
+        mock_new_btn.count.return_value = 1
+        mock_nick = MagicMock()
+        mock_nick.count.return_value = 1
+        mock_nick.first.inner_text.return_value = "L0ca1h0st"
+
+        def mock_locator(selector):
+            if "data-sign-form" in selector or "xsj-sign-cta" in selector:
+                return mock_new_btn
+            if "xsj-sign-info h2" in selector:
+                return mock_nick
+            loc = MagicMock()
+            loc.count.return_value = 0
+            return loc
+
+        mock_page.locator.side_effect = mock_locator
+
+        mock_resp = MagicMock()
+        mock_resp.text.return_value = (
+            '{"code":"ok","message":"签到成功","signed":true,'
+            '"days":205,"lasted":200,"mdays":22,"rank":888,"reward":260,'
+            '"todayq":35946,"highestq":44754,"lastreward":260,'
+            '"progress":{"label":"称号 · 货车司机","hint":"再连签 165 天领 +8888 车票 · 勋章","max":false,"percent":11}}'
+        )
+        mock_resp_info = MagicMock()
+        mock_resp_info.value = mock_resp
+
+        class MockExpectResponse:
+            def __enter__(self):
+                return mock_resp_info
+
+            def __exit__(self, *args):
+                pass
+
+        mock_page.expect_response.return_value = MockExpectResponse()
+
+        mock_context = MagicMock()
+        mock_context.new_page.return_value = mock_page
+        mock_browser = MagicMock()
+        mock_browser.new_context.return_value = mock_context
+        mock_playwright = MagicMock()
+        mock_playwright.chromium.launch.return_value = mock_browser
+
+        with self._mock_playwright_context(mock_playwright):
+            result = client.do_sign_browser(wait_after_sign=0)
+
+        self.assertIn("用户：测试 (L0ca1h0st)", result)
+        self.assertIn("连续签到：200 天", result)
+        self.assertIn("签到等级：称号 · 货车司机", result)
+        self.assertIn("积分奖励：+260", result)
+        self.assertIn("总天数：205 天", result)
+        self.assertIn("本月签到：22 天", result)
+        self.assertIn("今日排名：第 888 名", result)
+        self.assertIn("签到结果：签到成功（+260 积分，今日第 888 名，累计 205 天）", result)
 
 
 

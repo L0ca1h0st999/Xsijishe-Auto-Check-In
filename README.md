@@ -13,7 +13,9 @@
 - **日期级幂等缓存**：当天账号全部签到成功后自动写入 GitHub Actions Cache，同一天内后续定时或重复触发自动跳过，节省 Actions 运行额度。
 - **网络诊断与健康检查**：内置出网 IP、目标 DNS 解析、TCP 延迟与 HTTP 网关响应诊断，便于排查环境问题。
 - **多账号与独立隔离**：支持换行或 `&&` 分隔多账号配置，各账号独立执行，单账号异常不影响其他账号。
-- **动态令牌自动提取**：自动从签到页面提取动态 `formhash` CSRF 令牌，无需手动抓取与维护。
+- **动态令牌自动提取**：自动从新版签到页（`plugin.php?id=k_misign:sign`）提取动态 `formhash` CSRF 令牌，通过 `POST` + JSON 接口完成打卡，并兼容旧版 `k_misign` 页面。
+- **异常状态码容错**：兼容站点签到页返回 HTTP `500` 但仍携带完整有效 HTML 正文的情况，避免误报错。
+- **丰富的签到统计**：输出用户名、连续签到、签到称号、积分奖励、累计天数、本月签到、今日排名与连签进度提示。
 - **防风控随机延迟**：定时执行时自动加入 0~60 秒随机延迟，并附带主流浏览器 Client Hints 请求头。
 - **仓库自动保活机制**：每月在独立的 `heartbeat` 分支生成空提交，防止 GitHub 官方因仓库 60 天无活动自动停用定时任务。
 
@@ -33,11 +35,11 @@
 
 1. 打开浏览器登录 [司机社](https://xsijishe.com/)。
 2. 按 `F12` 打开开发者工具，切换到 **Network（网络）** 标签页。
-3. 刷新页面或访问 [签到页面](https://xsijishe.com/k_misign-sign.html)。
-4. 在网络请求列表中点击任意 `xsijishe.com` 请求（如 `k_misign-sign.html`）。
+3. 刷新页面或访问 [签到页面](https://xsijishe.com/plugin.php?id=k_misign:sign)（旧链接 `k_misign-sign.html` 仍可访问）。
+4. 在网络请求列表中点击任意 `xsijishe.com` 请求（如 `plugin.php?id=k_misign:sign`）。
 5. 在 **Headers（标头）** -> **Request Headers（请求标头）** 中找到 `Cookie`。
 6. 复制整串 `Cookie` 内容。
-   - 基础鉴权需包含 `SgL6_2132_saltkey` 与 `SgL6_2132_auth` 字段。
+   - 基础鉴权通常包含 `*_saltkey` 与 `*_auth`（当前站点前缀示例：`dzddd0718a8dac_2132_saltkey`、`dzddd0718a8dac_2132_auth`），如页面触发 Cloudflare 验证还需包含 `cf_clearance`。
 
 ### 3. 配置 GitHub Actions Secrets
 
@@ -55,23 +57,23 @@
 
 - **单账号（直接粘贴完整 Cookie）**：
   ```text
-  SgL6_2132_saltkey=xxxxxx; SgL6_2132_auth=yyyyyy; ...
+  dzddd0718a8dac_2132_saltkey=xxxxxx; dzddd0718a8dac_2132_auth=yyyyyy; ...
   ```
 
 - **单账号（自定义昵称）**：
   ```text
-  user=老司机张三; cookie=SgL6_2132_saltkey=xxxxxx; SgL6_2132_auth=yyyyyy; ...
+  user=老司机张三; cookie=dzddd0718a8dac_2132_saltkey=xxxxxx; dzddd0718a8dac_2132_auth=yyyyyy; ...
   ```
 
 - **单账号（指定使用浏览器模式）**：
   ```text
-  user=老司机张三; mode=browser; cookie=SgL6_2132_saltkey=xxxxxx; ...
+  user=老司机张三; mode=browser; cookie=dzddd0718a8dac_2132_saltkey=xxxxxx; ...
   ```
 
 - **多账号（换行或 `&&` 分隔）**：
   ```text
-  user=张三; cookie=SgL6_...;
-  user=李四; cookie=SgL6_...;
+  user=张三; cookie=dzddd0718a8dac_2132_...;
+  user=李四; cookie=dzddd0718a8dac_2132_...;
   ```
 
 ---
@@ -124,11 +126,11 @@ playwright install chromium
 
 # 4. 设置环境变量并执行
 # Windows PowerShell
-$env:COOKIE_XSIJISHE = "user=我的账号; cookie=SgL6_2132_saltkey=...; SgL6_2132_auth=...;"
+$env:COOKIE_XSIJISHE = "user=我的账号; cookie=dzddd0718a8dac_2132_saltkey=...; dzddd0718a8dac_2132_auth=...;"
 python checkIn_Xsijishe.py
 
 # Linux / macOS
-export COOKIE_XSIJISHE="user=我的账号; cookie=SgL6_2132_saltkey=...; SgL6_2132_auth=...;"
+export COOKIE_XSIJISHE="user=我的账号; cookie=dzddd0718a8dac_2132_saltkey=...; dzddd0718a8dac_2132_auth=...;"
 python checkIn_Xsijishe.py
 
 # 5. 运行单元测试
@@ -148,7 +150,7 @@ uv run playwright install chromium
 
 # 2. 本地执行脚本
 # Windows PowerShell
-$env:COOKIE_XSIJISHE = "user=我的账号; cookie=SgL6_2132_saltkey=...; SgL6_2132_auth=...;"
+$env:COOKIE_XSIJISHE = "user=我的账号; cookie=dzddd0718a8dac_2132_saltkey=...; dzddd0718a8dac_2132_auth=...;"
 uv run checkIn_Xsijishe.py
 
 # 开启无头浏览器模式运行
@@ -158,6 +160,30 @@ uv run checkIn_Xsijishe.py
 # 3. 执行测试
 uv run pytest -v
 ```
+
+---
+
+## 签到接口协议说明（2026 改版）
+
+新版司机社 `k_misign` 插件（`Discuz! X3.5`，由 `sign-ui.js` 驱动）已切换为表单 + JSON 协议：
+
+- **签到页地址**：`GET https://xsijishe.com/plugin.php?id=k_misign:sign`（`k_misign-sign.html` 仍可渲染同一页面）
+  - **注意**：当前站点签到页在正常返回完整 HTML 正文时可能携带 HTTP `500` 状态码，脚本已针对包含签到页特征标记的响应做容错处理。
+- **签到提交接口**：`POST https://xsijishe.com/plugin.php?id=k_misign:sign&operation=qiandao`
+  - 请求头：`Content-Type: application/x-www-form-urlencoded; charset=UTF-8`
+  - 请求体：`formhash=<页面表单提取的 formhash>`
+- **返回 JSON 关键字段**：
+  - `code`：`"ok"`（签到成功）/ `"already"`（今日已签）
+  - `signed`：`true` / `false`
+  - `message`：提示信息
+  - `lasted`（连续签到）、`days`（累计签到）、`mdays`（本月签到）、`rank`（今日排名）、`reward` / `lastreward`（积分奖励）
+  - `todayq`（今日已签总人数）、`highestq`（历史最高人数）
+  - `progress`：`{ label, hint, max, percent }`（称号、下一阶段提示与进度百分比）
+- **页面关键 DOM 属性**：
+  - 顶栏状态：`a.xsj-sign-top[data-sign-state="ready"|"done"]`、`[data-sign-label]`
+  - 签到卡片：`.xsj-sign-hero`、`[data-sign-level]`、`[data-sign-hint]`、`[data-sign-progress]`、`[data-sign-lasted]`、`[data-sign-days]`、`[data-sign-mdays]`
+  - 操作区域：`[data-sign-action]`、`form[data-sign-form]`、`[data-sign-result].xsj-sign-arrived`
+  - 全站动态：`.xsj-sign-totals`（注：未签到时该区块仍包含“今日已签”文案，脚本已改为按表单/状态属性判定，避免误判）
 
 ---
 
