@@ -683,6 +683,53 @@ class XsijisheWorkflowTests(unittest.TestCase):
         self.assertIn("今日排名：第 888 名", result)
         self.assertIn("签到结果：签到成功（+260 积分，今日第 888 名，累计 205 天）", result)
 
+    def test_new_ui_proxy_mode_uses_origin_target_headers(self):
+        """HTTP mode through a reverse proxy must still send target Origin/Referer."""
+        page_html = """
+        <html>
+          <a href="home.php?mod=space&amp;uid=123">Tester</a>
+          <section class="xsj-sign-hero">
+            <div class="xsj-sign-info"><h2>Tester</h2></div>
+            <form data-sign-form=""><input type="hidden" name="formhash" value="abcd1234"></form>
+          </section>
+        </html>
+        """
+        ok_json = (
+            '{"code":"ok","message":"签到成功","signed":true,'
+            '"days":10,"lasted":5,"mdays":3,"rank":12,"reward":200,'
+            '"todayq":100,"highestq":200,"lastreward":200,'
+            '"progress":{"label":"称号 · 新手司机","hint":"再连签 5 天","max":false,"percent":50}}'
+        )
+        session = FakeSession([FakeResponse(page_html), FakeResponse(ok_json)])
+        client = Xsijishe(
+            {
+                "user": "账号1",
+                "cookie": "dummy=1",
+                "vercel_url": "https://xsijishe-proxy-vercel.vercel.app",
+            },
+            session=session,
+        )
+        result = client.do_sign(wait_after_sign=0)
+        self.assertIn("签到成功", result)
+        _, post_url, post_kwargs = session.calls[1]
+        self.assertEqual(
+            post_url,
+            "https://xsijishe-proxy-vercel.vercel.app/plugin.php?id=k_misign:sign&operation=qiandao",
+        )
+        self.assertEqual(post_kwargs["headers"]["Origin"], "https://xsijishe.com")
+        self.assertEqual(
+            post_kwargs["headers"]["Referer"],
+            "https://xsijishe.com/plugin.php?id=k_misign:sign",
+        )
+
+    def test_rewrite_base_href_for_proxy(self):
+        html = '<html><head><base href="https://xsijishe.com/" /></head></html>'
+        rewritten = Xsijishe._rewrite_base_href(html, "https://xsijishe-proxy-vercel.vercel.app")
+        self.assertIn(
+            '<base href="https://xsijishe-proxy-vercel.vercel.app/" />',
+            rewritten,
+        )
+
 
 
 class MainIntegrationTests(unittest.TestCase):

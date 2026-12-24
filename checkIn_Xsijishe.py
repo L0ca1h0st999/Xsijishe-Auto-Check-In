@@ -320,7 +320,7 @@ class Xsijishe:
             headers["User-Agent"] = custom_ua
         headers["Cookie"] = self.cookie
         # Referer should always be the standard target sign page
-        headers["Referer"] = self.sign_page_url
+        headers["Referer"] = f"{DEFAULT_BASE_URL}{SIGN_PAGE_PATH}"
         if extra:
             headers.update(extra)
         return headers
@@ -710,8 +710,8 @@ class Xsijishe:
         if ui_version == "new":
             headers = {
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Origin": self.base_url,
-                "Referer": self.sign_page_url,
+                "Origin": DEFAULT_BASE_URL,
+                "Referer": f"{DEFAULT_BASE_URL}{SIGN_PAGE_PATH}",
                 "X-Requested-With": "XMLHttpRequest",
             }
             resp = self._request(
@@ -732,7 +732,7 @@ class Xsijishe:
         # Legacy Discuz! k_misign plugin AJAX GET endpoint
         ajax_headers = {
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": self.sign_page_url,
+            "Referer": f"{DEFAULT_BASE_URL}{SIGN_PAGE_PATH}",
         }
         sign_url = f"{self.sign_api_url}&format=button&formhash={formhash}"
         resp = self._request("GET", sign_url, headers=ajax_headers)
@@ -777,6 +777,17 @@ class Xsijishe:
             lines.append(f"💡 进度提示：{hint}")
         lines.append(status_line)
         return "\n".join(lines)
+
+    @staticmethod
+    def _rewrite_base_href(html: str, base_url: str) -> str:
+        """Rewrite `<base href="https://xsijishe.com/">` to stay on the proxy origin."""
+        target = base_url.rstrip("/")
+        return re.sub(
+            r'(<base\s+[^>]*?href=["\'])https?://xsijishe\.com/?(["\'])',
+            rf"\g<1>{target}/\g<2>",
+            html,
+            flags=re.IGNORECASE,
+        )
 
     def do_sign_browser(self, wait_after_sign: float | None = None) -> str:
         """Execute sign-in using a headless browser to bypass Cloudflare Turnstile / 5s shield."""
@@ -856,6 +867,38 @@ class Xsijishe:
                 page = context.new_page()
                 captured_sign_rewards: list[str] = []
                 captured_sign_json: list[dict[str, Any]] = []
+
+                if self.base_url != DEFAULT_BASE_URL:
+                    def rewrite_doc_base(route):
+                        req = route.request
+                        if req.resource_type != "document" or req.method.upper() != "GET":
+                            route.continue_()
+                            return
+                        try:
+                            resp = route.fetch()
+                            ct = (resp.headers.get("content-type") or "").lower()
+                            if "text/html" in ct:
+                                rewritten = self._rewrite_base_href(resp.text(), self.base_url)
+                                headers = {
+                                    k: v
+                                    for k, v in resp.headers.items()
+                                    if k.lower() not in ("content-length", "content-encoding")
+                                }
+                                route.fulfill(
+                                    status=resp.status,
+                                    headers=headers,
+                                    body=rewritten,
+                                )
+                                return
+                            route.fulfill(response=resp)
+                        except Exception:
+                            route.continue_()
+
+                    try:
+                        page.route("**/plugin.php*", rewrite_doc_base)
+                        page.route("**/k_misign-sign.html*", rewrite_doc_base)
+                    except Exception:
+                        pass
 
                 def handle_response(response):
                     try:

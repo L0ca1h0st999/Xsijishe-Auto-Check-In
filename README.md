@@ -82,15 +82,53 @@
 
 ### 路线一：轻量 HTTP 模式（默认）
 - **特点**：速度极快（数秒内完成），无需安装额外浏览器组件。
-- **解决 403 拦截**：由于 GitHub Actions 机房 IP 容易被 Cloudflare 拦截，推荐配合免费的 Vercel 反向代理使用。
-  - 在 Vercel 新建项目，根目录配置 `vercel.json`：
+- **解决 403 与同源校验问题**：由于 GitHub Actions 机房 IP 容易被 Cloudflare 拦截，可配合免费的 Vercel 反向代理使用。
+  - **重要**：新版 `k_misign` 签到接口校验 `Origin` / `Referer` 必须为 `https://xsijishe.com`。仅使用简单的 `rewrites` 会在浏览器模式下触发 `请求无效或无签到权限，请刷新后重试`，且可能出现 `/` 返回 404；而普通 Serverless Function 反向代理会经由美国 `iad1` 节点二次出网，容易触发 Cloudflare 403。推荐使用 **Vercel Edge `routes` + `transforms`**（保留边缘节点直转并改写请求头）：
     ```json
     {
-      "rewrites": [
-        { "source": "/:path*", "destination": "https://xsijishe.com/:path*" }
+      "$schema": "https://openapi.vercel.sh/vercel.json",
+      "version": 2,
+      "routes": [
+        {
+          "src": "^/plugin\\.php$",
+          "dest": "https://xsijishe.com/plugin.php",
+          "transforms": [
+            {
+              "type": "request.headers",
+              "op": "set",
+              "target": { "key": "origin" },
+              "args": "https://xsijishe.com"
+            },
+            {
+              "type": "request.headers",
+              "op": "set",
+              "target": { "key": "referer" },
+              "args": "https://xsijishe.com/plugin.php?id=k_misign:sign"
+            }
+          ]
+        },
+        {
+          "src": "^/(.*)$",
+          "dest": "https://xsijishe.com/$1",
+          "transforms": [
+            {
+              "type": "request.headers",
+              "op": "set",
+              "target": { "key": "origin" },
+              "args": "https://xsijishe.com"
+            },
+            {
+              "type": "request.headers",
+              "op": "set",
+              "target": { "key": "referer" },
+              "args": "https://xsijishe.com/"
+            }
+          ]
+        }
       ]
     }
     ```
+  - 同时，脚本在浏览器模式（`USE_BROWSER=true`）走反代域名时会自动将页面 `<base href="https://xsijishe.com/" />` 改写为反代域名，确保 `sign-ui.js` 同源校验通过。
   - 将生成的域名填入 GitHub Secrets 的 `VERCEL_PROXY_URL`。
 
 ### 路线二：无头浏览器过盾模式（推荐，遇 403 启用）
