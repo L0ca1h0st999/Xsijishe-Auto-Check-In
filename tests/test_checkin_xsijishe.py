@@ -730,6 +730,46 @@ class XsijisheWorkflowTests(unittest.TestCase):
             rewritten,
         )
 
+    def test_sec_ch_ua_matches_custom_user_agent(self):
+        client = Xsijishe(
+            {
+                "user": "测试",
+                "cookie": "a=1",
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
+            }
+        )
+        headers = client._headers()
+        self.assertIn('"Chromium";v="159"', headers["sec-ch-ua"])
+        self.assertIn('"Google Chrome";v="159"', headers["sec-ch-ua"])
+
+    def test_is_cf_challenge_page_chinese_and_english(self):
+        self.assertTrue(Xsijishe._is_cf_challenge_page("请稍候…", ""))
+        self.assertTrue(Xsijishe._is_cf_challenge_page("Just a moment...", ""))
+        self.assertTrue(Xsijishe._is_cf_challenge_page("首页", "<div class='challenge-platform'></div>"))
+        self.assertFalse(Xsijishe._is_cf_challenge_page("每日签到 - 司机社", "<html></html>"))
+
+    def test_do_sign_browser_reports_chinese_cf_challenge(self):
+        client = Xsijishe({"user": "测试", "cookie": "dummy=1", "mode": "browser"})
+
+        mock_page = MagicMock()
+        mock_page.title.return_value = "请稍候…"
+        mock_page.content.return_value = "<html><title>请稍候…</title></html>"
+
+        mock_context = MagicMock()
+        mock_context.new_page.return_value = mock_page
+        mock_browser = MagicMock()
+        mock_browser.new_context.return_value = mock_context
+        mock_playwright = MagicMock()
+        mock_playwright.chromium.launch.return_value = mock_browser
+
+        with self._mock_playwright_context(mock_playwright):
+            with unittest.mock.patch("checkIn_Xsijishe.time.sleep"):
+                with self.assertRaises(XsijisheAPIError) as ctx:
+                    client.do_sign_browser(wait_after_sign=0)
+
+        self.assertIn("Cloudflare 人机质询未能自动通过", str(ctx.exception))
+        self.assertIn("请稍候…", str(ctx.exception))
+
 
 
 class MainIntegrationTests(unittest.TestCase):

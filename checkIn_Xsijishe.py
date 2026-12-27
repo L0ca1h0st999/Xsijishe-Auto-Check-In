@@ -36,13 +36,21 @@ DEFAULT_USER_AGENT = (
     "Chrome/155.0.0.0 Safari/537.36"
 )
 
+
+def build_sec_ch_ua(user_agent: str | None) -> str:
+    """Derive sec-ch-ua header major version from a Chrome/Chromium User-Agent."""
+    match = re.search(r"Chrome/(\d+)", user_agent or "")
+    major = match.group(1) if match else "155"
+    return f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not-A.Brand";v="99"'
+
+
 DEFAULT_HEADERS = {
     "User-Agent": os.getenv("USER_AGENT") or DEFAULT_USER_AGENT,
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
     ),
     "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "sec-ch-ua": '"Chromium";v="155", "Google Chrome";v="155", "Not-A.Brand";v="99"',
+    "sec-ch-ua": build_sec_ch_ua(os.getenv("USER_AGENT") or DEFAULT_USER_AGENT),
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "document",
@@ -169,12 +177,15 @@ def check_network_connectivity(timeout: float = 5.0) -> dict[str, str]:
             text = probe_resp.text or ""
             if (
                 "Just a moment" in text
+                or "请稍候" in text
                 or "challenges.cloudflare.com" in text
                 or "challenge-platform" in text
                 or "__CF$cv$params" in text
                 or "cf-mitigated" in probe_resp.headers
             ):
-                report["gateway_status"] = f"HTTP 403 [Cloudflare 5秒盾拦截] (CF-Ray: {cf_ray or '无'})"
+                report["gateway_status"] = (
+                    f"HTTP 403 [Cloudflare 5秒盾拦截（未带 Cookie 探测，仅供参考）] (CF-Ray: {cf_ray or '无'})"
+                )
             else:
                 report["gateway_status"] = f"HTTP 403 拒绝访问 (CF-Ray: {cf_ray or '无'})"
         else:
@@ -318,6 +329,7 @@ class Xsijishe:
         custom_ua = self.account.get("user_agent") or os.getenv("USER_AGENT")
         if custom_ua:
             headers["User-Agent"] = custom_ua
+        headers["sec-ch-ua"] = build_sec_ch_ua(headers["User-Agent"])
         headers["Cookie"] = self.cookie
         # Referer should always be the standard target sign page
         headers["Referer"] = f"{DEFAULT_BASE_URL}{SIGN_PAGE_PATH}"
@@ -779,6 +791,25 @@ class Xsijishe:
         return "\n".join(lines)
 
     @staticmethod
+    def _is_cf_challenge_page(title: str, content: str = "") -> bool:
+        """Detect English or Chinese Cloudflare interstitial/challenge pages."""
+        title_markers = (
+            "Just a moment",
+            "Attention Required",
+            "请稍候",
+            "安全验证",
+            "Checking your browser",
+        )
+        content_markers = (
+            "challenge-platform",
+            "challenges.cloudflare.com",
+            "__CF$cv$params",
+        )
+        return any(m in (title or "") for m in title_markers) or any(
+            m in (content or "") for m in content_markers
+        )
+
+    @staticmethod
     def _rewrite_base_href(html: str, base_url: str) -> str:
         """Rewrite `<base href="https://xsijishe.com/">` to stay on the proxy origin."""
         target = base_url.rstrip("/")
@@ -934,12 +965,18 @@ class Xsijishe:
                 title = page.title()
                 content = page.content()
 
-                if "Just a moment" in title or "Attention Required" in title or "challenge-platform" in content:
+                if self._is_cf_challenge_page(title, content):
                     time.sleep(5)
                     title = page.title()
                     content = page.content()
-                    if "Just a moment" in title or "Attention Required" in title:
-                        raise XsijisheAPIError(f"Cloudflare 人机质询未能自动通过 (页面标题: {title})")
+                    if self._is_cf_challenge_page(title, content):
+                        raise XsijisheAPIError(
+                            f"Cloudflare 人机质询未能自动通过 (页面标题: {title})\n"
+                            "   💡 说明：若站点开启了全站质询，cf_clearance 会同时绑定出口 IP 与 User-Agent，"
+                            "云端机房动态 IP 通常无法复用本地浏览器获得的 cf_clearance。\n"
+                            "   🔧 建议：优先在固定出口 IP 的本地/自建主机运行（保持 PROXY、USER_AGENT 与浏览器一致），"
+                            "或在 GitHub Actions 中配置同出口 IP 代理 / Self-hosted Runner。"
+                        )
 
                 if "discuz_uid = '0'" in content or 'discuz_uid = "0"' in content:
                     raise XsijisheAPIError("账号 Cookie 已失效或未登录，请重新获取")
